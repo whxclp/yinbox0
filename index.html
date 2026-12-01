@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -486,12 +486,15 @@ let curMedia = audio;   // 当前播放的媒体（audio 或 video）
 // 兜底：加载时强制回到主界面（防止手机浏览器恢复上次的「网上搜歌」面板状态）
 try{ document.getElementById('onlineSearch').style.display='none'; }catch(e){}
 
-// ===== 歌单加载 =====
-// ===== 歌单加载（本机缓存秒开 + 多线路并发 + gzip 小包）=====
-// 说明：GitHub Pages 在国内直连很慢（实测 767KB 的 songs.json 要 30~60s），
-// 所以改成：①先用 localStorage 里的上一份歌单秒开；②同时向「加速镜像(gh-proxy) + 官方站」
-// 多线路抢答，谁先回来用谁；③优先取 gzip 压缩包（仅 227KB，约为原始体积的 30%）。
-const SONGS_CACHE_KEY = 'cloudSongsCacheV1';
+// ===== 歌单加载（本机缓存秒开 + 多线路并发 + gzip 小包 + 歌词分离）=====
+// 背景：GitHub Pages 国内直连很慢（实测 767KB 的 songs.json 要 30~60s）。
+// 现在的做法：
+//   ① 歌单拆成「列表」和「歌词」两个文件：列表仅 30KB(gz)，先把界面秒开；
+//      歌词单独后台加载，播到有词的歌时已经就位。
+//   ② 优先走加速镜像 gh-proxy（实测比直连快 5~6 倍），镜像与官方站多线路抢答，谁先回用谁。
+//   ③ 上一份歌单/歌词缓存在 localStorage，二次打开 0 等待。
+const SONGS_CACHE_KEY = 'cloudSongsCacheV2';
+const LRC_CACHE_KEY = 'cloudLrcCacheV1';
 const SONGS_REPO = (function(){
   try{
     var seg = location.pathname.split('/').filter(Boolean)[0];
@@ -499,6 +502,8 @@ const SONGS_REPO = (function(){
   }catch(e){ return 'yinbox3'; }
 })();
 const SONGS_RAW = 'https://raw.githubusercontent.com/whxclp/' + SONGS_REPO + '/main/';
+const SONGS_MIRROR = 'https://gh-proxy.com/';
+let lrcMap = null;
 
 function songsApplyData(d){
   songs = Array.isArray(d.songs) ? d.songs.filter(s=>s && s.file) : [];
@@ -506,15 +511,14 @@ function songsApplyData(d){
   // 首次打开：无收藏记录则空收藏，全部歌曲显示在「歌曲」分类
   applyFilter();
 }
-function songsReadCache(){
+function songsReadCache(key){
   try{
-    var o = JSON.parse(localStorage.getItem(SONGS_CACHE_KEY) || 'null');
-    if(o && o.d && Array.isArray(o.d.songs)) return o;
-  }catch(e){}
-  return null;
+    var o = JSON.parse(localStorage.getItem(key) || 'null');
+    return (o && o.d) ? o : null;
+  }catch(e){ return null; }
 }
-function songsWriteCache(text){
-  try{ localStorage.setItem(SONGS_CACHE_KEY, JSON.stringify({t: Date.now(), n: text.length, d: JSON.parse(text)})); }catch(e){}
+function songsWriteCache(key, text){
+  try{ localStorage.setItem(key, JSON.stringify({t: Date.now(), n: text.length, d: JSON.parse(text)})); }catch(e){}
 }
 function songsGunzip(buf){
   if(typeof DecompressionStream !== 'function') return Promise.reject(new Error('no DecompressionStream'));
@@ -529,43 +533,75 @@ function songsFetchOne(url, gz, ms){
       if(!r.ok) throw new Error('HTTP ' + r.status);
       return gz ? r.arrayBuffer().then(songsGunzip) : r.text();
     })
-    .then(function(t){
-      var d = JSON.parse(t);
-      if(!d || !Array.isArray(d.songs)) throw new Error('bad json');
-      return {d: d, len: t.length};
-    })
     .finally(function(){ clearTimeout(tid); });
 }
-function songsFetchFast(){
-  var lines = [];
-  // ① 加速镜像 + gzip（最快，实测 3~5s）
-  lines.push(songsFetchOne('https://gh-proxy.com/' + SONGS_RAW + 'songs.json.gz', true, 15000));
-  // ② 加速镜像 + 原始（gzip 解码不可用时兜底）
-  lines.push(songsFetchOne('https://gh-proxy.com/' + SONGS_RAW + 'songs.json', false, 25000));
-  // ③ 本站（GitHub Pages）直连
-  lines.push(songsFetchOne('songs.json?v=' + Date.now(), false, 60000));
+// 多线路抢答：镜像优先，官方站兜底
+function songsRace(name, gz, mirrorMs, directMs){
+  var lines = [
+    songsFetchOne(SONGS_MIRROR + SONGS_RAW + name + '.gz', true, mirrorMs),
+    songsFetchOne(SONGS_MIRROR + SONGS_RAW + name, false, mirrorMs + 10000),
+    songsFetchOne(name + '?v=' + Date.now(), false, directMs)
+  ];
   return new Promise(function(resolve, reject){
     var done = false, fails = 0;
     lines.forEach(function(p){
-      p.then(function(r){ if(!done){ done = true; resolve(r); } })
+      p.then(function(t){ if(!done){ done = true; resolve(t); } })
        .catch(function(){ fails++; if(!done && fails === lines.length) reject(new Error('all sources failed')); });
     });
   });
 }
-function loadSongs(){
-  var cache = songsReadCache();
-  if(cache){
-    try{ songsApplyData(cache.d); }catch(e){ cache = null; }
-  }
-  songsFetchFast().then(function(r){
-    var changed = !cache || (r.len !== cache.n);
-    if(changed){ songsApplyData(r.d); }
-    songsWriteCache(JSON.stringify(r.d));
-  }).catch(function(){
-    if(!cache){
-      document.getElementById('list').innerHTML =
-        '<div class="empty">歌单加载失败。<br>如果是本地双击打开（file://），浏览器不允许读取歌曲清单——<br>请部署到 GitHub 网页后使用（见 README 第一步）。</div>';
+// 把歌词并进已加载的歌单（列表里没有 lrc 字段时用）
+function songsMergeLrc(){
+  if(!lrcMap) return 0;
+  var n = 0;
+  songs.forEach(function(s){ if(!s.lrc && lrcMap[s.file]){ s.lrc = lrcMap[s.file]; n++; } });
+  if(n && cur >= 0){
+    var cs = shown[cur];
+    if(cs && cs.lrc){
+      var lrc = parseLrc(cs.lrc || '');
+      if(lrc && lrc.lines && lrc.lines.length){ showLyric(lrc, 0); renderTracks(cs, lrc); }
     }
+  }
+  return n;
+}
+function songsLoadLrc(){
+  var cached = songsReadCache(LRC_CACHE_KEY);
+  if(cached && cached.d){ lrcMap = cached.d; songsMergeLrc(); }
+  songsRace('lrc.json', true, 20000, 45000).then(function(t){
+    var d = JSON.parse(t);
+    if(!d || typeof d !== 'object') throw new Error('bad lrc json');
+    lrcMap = d;
+    songsMergeLrc();
+    songsWriteCache(LRC_CACHE_KEY, t);
+  }).catch(function(){});
+}
+function loadSongs(){
+  var cached = songsReadCache(SONGS_CACHE_KEY);
+  if(cached && cached.d){
+    try{ songsApplyData(cached.d); }catch(e){ cached = null; }
+  }
+  // ① 先拿「轻列表」（30KB gz）：镜像 → 官方站
+  songsRace('songs.light.json', true, 15000, 40000).then(function(t){
+    var d = JSON.parse(t);
+    if(!d || !Array.isArray(d.songs)) throw new Error('bad songs json');
+    var changed = !cached || (t.length !== cached.n);
+    if(changed){ songsApplyData(d); }
+    songsWriteCache(SONGS_CACHE_KEY, t);
+    songsMergeLrc();
+    // ② 歌词后台补：列表已上屏，不挡打开速度
+    setTimeout(songsLoadLrc, 600);
+  }).catch(function(){
+    // ③ 轻列表都不通，退回完整 songs.json（老结构，自带 lrc）
+    songsRace('songs.json', true, 30000, 60000).then(function(t){
+      var d = JSON.parse(t);
+      if(!d || !Array.isArray(d.songs)) throw new Error('bad songs json');
+      songsApplyData(d);
+    }).catch(function(){
+      if(!cached){
+        document.getElementById('list').innerHTML =
+          '<div class="empty">歌单加载失败。<br>如果是本地双击打开（file://），浏览器不允许读取歌曲清单——<br>请部署到 GitHub 网页后使用（见 README 第一步）。</div>';
+      }
+    });
   });
 }
 
