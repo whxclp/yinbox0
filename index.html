@@ -487,19 +487,86 @@ let curMedia = audio;   // 当前播放的媒体（audio 或 video）
 try{ document.getElementById('onlineSearch').style.display='none'; }catch(e){}
 
 // ===== 歌单加载 =====
-function loadSongs(){
-  fetch('songs.json?v='+Date.now(), {cache:'no-store'})
-    .then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
-    .then(d=>{
-      songs = Array.isArray(d.songs) ? d.songs.filter(s=>s && s.file) : [];
-      // 收藏 = 用户显式点序号收藏（本设备 localStorage）；新入库歌曲不自动进收藏
-      // 首次打开：无收藏记录则空收藏，全部歌曲显示在「歌曲」分类
-      applyFilter();
+// ===== 歌单加载（本机缓存秒开 + 多线路并发 + gzip 小包）=====
+// 说明：GitHub Pages 在国内直连很慢（实测 767KB 的 songs.json 要 30~60s），
+// 所以改成：①先用 localStorage 里的上一份歌单秒开；②同时向「加速镜像(gh-proxy) + 官方站」
+// 多线路抢答，谁先回来用谁；③优先取 gzip 压缩包（仅 227KB，约为原始体积的 30%）。
+const SONGS_CACHE_KEY = 'cloudSongsCacheV1';
+const SONGS_REPO = (function(){
+  try{
+    var seg = location.pathname.split('/').filter(Boolean)[0];
+    return (location.hostname.indexOf('github.io') >= 0 && seg) ? seg : 'yinbox3';
+  }catch(e){ return 'yinbox3'; }
+})();
+const SONGS_RAW = 'https://raw.githubusercontent.com/whxclp/' + SONGS_REPO + '/main/';
+
+function songsApplyData(d){
+  songs = Array.isArray(d.songs) ? d.songs.filter(s=>s && s.file) : [];
+  // 收藏 = 用户显式点序号收藏（本设备 localStorage）；新入库歌曲不自动进收藏
+  // 首次打开：无收藏记录则空收藏，全部歌曲显示在「歌曲」分类
+  applyFilter();
+}
+function songsReadCache(){
+  try{
+    var o = JSON.parse(localStorage.getItem(SONGS_CACHE_KEY) || 'null');
+    if(o && o.d && Array.isArray(o.d.songs)) return o;
+  }catch(e){}
+  return null;
+}
+function songsWriteCache(text){
+  try{ localStorage.setItem(SONGS_CACHE_KEY, JSON.stringify({t: Date.now(), n: text.length, d: JSON.parse(text)})); }catch(e){}
+}
+function songsGunzip(buf){
+  if(typeof DecompressionStream !== 'function') return Promise.reject(new Error('no DecompressionStream'));
+  var ds = new DecompressionStream('gzip');
+  return new Response(new Response(buf).body.pipeThrough(ds)).text();
+}
+function songsFetchOne(url, gz, ms){
+  var ctrl = new AbortController();
+  var tid = setTimeout(function(){ ctrl.abort(); }, ms);
+  return fetch(url, {signal: ctrl.signal, cache: 'force-cache'})
+    .then(function(r){
+      if(!r.ok) throw new Error('HTTP ' + r.status);
+      return gz ? r.arrayBuffer().then(songsGunzip) : r.text();
     })
-    .catch(()=>{
+    .then(function(t){
+      var d = JSON.parse(t);
+      if(!d || !Array.isArray(d.songs)) throw new Error('bad json');
+      return {d: d, len: t.length};
+    })
+    .finally(function(){ clearTimeout(tid); });
+}
+function songsFetchFast(){
+  var lines = [];
+  // ① 加速镜像 + gzip（最快，实测 3~5s）
+  lines.push(songsFetchOne('https://gh-proxy.com/' + SONGS_RAW + 'songs.json.gz', true, 15000));
+  // ② 加速镜像 + 原始（gzip 解码不可用时兜底）
+  lines.push(songsFetchOne('https://gh-proxy.com/' + SONGS_RAW + 'songs.json', false, 25000));
+  // ③ 本站（GitHub Pages）直连
+  lines.push(songsFetchOne('songs.json?v=' + Date.now(), false, 60000));
+  return new Promise(function(resolve, reject){
+    var done = false, fails = 0;
+    lines.forEach(function(p){
+      p.then(function(r){ if(!done){ done = true; resolve(r); } })
+       .catch(function(){ fails++; if(!done && fails === lines.length) reject(new Error('all sources failed')); });
+    });
+  });
+}
+function loadSongs(){
+  var cache = songsReadCache();
+  if(cache){
+    try{ songsApplyData(cache.d); }catch(e){ cache = null; }
+  }
+  songsFetchFast().then(function(r){
+    var changed = !cache || (r.len !== cache.n);
+    if(changed){ songsApplyData(r.d); }
+    songsWriteCache(JSON.stringify(r.d));
+  }).catch(function(){
+    if(!cache){
       document.getElementById('list').innerHTML =
         '<div class="empty">歌单加载失败。<br>如果是本地双击打开（file://），浏览器不允许读取歌曲清单——<br>请部署到 GitHub 网页后使用（见 README 第一步）。</div>';
-    });
+    }
+  });
 }
 
 // ===== 工具分类（可下载的小脚本；文件统一放媒体仓 yinbox3）=====
