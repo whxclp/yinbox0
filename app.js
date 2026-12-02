@@ -691,14 +691,20 @@ function loadMedia(media, f){
   };
   apply();
 }
-// ===== HLS 流式播放（自适应码率：网络好走480p，差自动降360p，手机上起播快不卡）=====
+// ===== HLS 流式播放（自适应码率：网络好走480p，差自动降360p；线路自动切换）=====
 let hlsInst = null;
 let hlsWanted = 0;
-const HLS_PROXY = 'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/';
-function hlsAbs(rel){
-  if(/^https?:\/\//i.test(rel)) return rel;
-  if(location.hostname.indexOf('github.io') < 0) return rel;
-  return HLS_PROXY + SONGS_REPO + '/main/' + rel.split('/').map(encodeURIComponent).join('/');
+function hlsCands(rel){
+  rel = String(rel || '');
+  if(/^https?:\/\//i.test(rel)) return [rel];
+  if(location.hostname.indexOf('github.io') < 0) return [rel];
+  var p = rel.split('/').map(encodeURIComponent).join('/');
+  var repo = SONGS_REPO;
+  return [
+    'https://gcore.jsdelivr.net/gh/whxclp/' + repo + '@main/' + p,
+    'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/' + repo + '/main/' + p,
+    'https://whxclp.github.io/' + repo + '/' + p
+  ];
 }
 function destroyHls(){
   hlsWanted++;
@@ -711,46 +717,78 @@ function hlsFallback(media, s){
 function ensureHlsLib(cb){
   if(window.Hls) return cb(true);
   const KEY = 'hlsJsCache_v1';
+  function inject(t){
+    try{
+      const sc = document.createElement('script');
+      sc.textContent = t;
+      document.body.appendChild(sc);
+    }catch(e){}
+  }
   let cached = null;
   try{ cached = localStorage.getItem(KEY); }catch(e){}
-  if(cached && cached.length > 50000){
-    try{ const sc = document.createElement('script'); sc.textContent = cached; document.body.appendChild(sc); }catch(e){}
-    if(window.Hls) return cb(true);
-  }
-  fetch((location.hostname.indexOf('github.io') < 0 ? 'hls.js' : HLS_PROXY + SONGS_REPO + '/main/hls.js'), {cache: 'force-cache'}).then(function(r){
-    if(!r.ok) throw new Error('HTTP ' + r.status);
-    return r.text();
-  }).then(function(t){
-    try{ localStorage.setItem(KEY, t); }catch(e){}
-    const sc = document.createElement('script'); sc.textContent = t; document.body.appendChild(sc);
-    cb(!!window.Hls);
-  }).catch(function(){ cb(false); });
+  if(cached && cached.length > 50000){ inject(cached); if(window.Hls) return cb(true); }
+  const urls = (location.hostname.indexOf('github.io') < 0) ? ['hls.js'] : [
+    'https://gcore.jsdelivr.net/gh/whxclp/' + SONGS_REPO + '@main/hls.js',
+    'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/' + SONGS_REPO + '/main/hls.js',
+    'https://whxclp.github.io/' + SONGS_REPO + '/hls.js'
+  ];
+  let i = 0;
+  (function next(){
+    if(i >= urls.length) return cb(false);
+    const u = urls[i++];
+    const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const tm = setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} }, 18000);
+    const opt = { cache: 'force-cache' };
+    if(ctl) opt.signal = ctl.signal;
+    fetch(u, opt).then(function(r){
+      if(!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    }).then(function(t){
+      clearTimeout(tm);
+      if(!t || t.length < 50000) throw new Error('too small');
+      try{ localStorage.setItem(KEY, t); }catch(e){}
+      inject(t);
+      if(window.Hls) cb(true); else next();
+    }).catch(function(){ clearTimeout(tm); next(); });
+  })();
 }
 function playHls(media, rel, s){
   destroyHls();
   const my = hlsWanted;
-  const url = hlsAbs(rel);
+  const cands = hlsCands(rel);
   ensureHlsLib(function(ok){
     if(my !== hlsWanted) return;
-    if(ok && window.Hls && window.Hls.isSupported()){
-      const h = new window.Hls({ maxBufferLength: 12, maxMaxBufferLength: 30, capLevelToPlayerSize: true, startLevel: -1 });
+    if(!(ok && window.Hls && window.Hls.isSupported())){
+      if(media.canPlayType('application/vnd.apple.mpegurl')){ media.src = cands[0]; media.play().catch(function(){}); return; }
+      hlsFallback(media, s);
+      media.play().catch(function(){});
+      return;
+    }
+    let ci = 0;
+    function weary(){
+      if(my !== hlsWanted) return;
+      if(ci >= cands.length){ hlsFallback(media, s); media.play().catch(function(){}); return; }
+      const url = cands[ci++];
+      const h = new window.Hls({
+        maxBufferLength: 12, maxMaxBufferLength: 30, capLevelToPlayerSize: true, startLevel: -1,
+        manifestLoadingMaxRetry: 1, manifestLoadingTimeOut: 12000,
+        levelLoadingTimeOut: 15000, fragLoadingTimeOut: 20000, fragLoadingMaxRetry: 2
+      });
       hlsInst = h;
-      h.on(window.Hls.Events.MANIFEST_PARSED, function(){ media.play().catch(function(){}); });
+      let started = false;
+      h.on(window.Hls.Events.MANIFEST_PARSED, function(){ started = true; media.play().catch(function(){}); });
       h.on(window.Hls.Events.ERROR, function(ev, data){
-        if(data && data.fatal){
-          try{ h.destroy(); }catch(e){}
-          if(hlsInst === h) hlsInst = null;
-          hlsFallback(media, s);
-          media.play().catch(function(){});
-        }
+        if(!data || !data.fatal) return;
+        try{ h.destroy(); }catch(e){}
+        if(hlsInst === h) hlsInst = null;
+        if(!started || data.type === 'networkError'){ weary(); return; }
+        hlsFallback(media, s);
+        media.play().catch(function(){});
       });
       h.loadSource(url);
       h.attachMedia(media);
-      return;
     }
-    if(media.canPlayType('application/vnd.apple.mpegurl')){ media.src = url; media.play().catch(function(){}); return; }
-    hlsFallback(media, s);
-    media.play().catch(function(){});
+    weary();
   });
 }
 function stopMedia(){
