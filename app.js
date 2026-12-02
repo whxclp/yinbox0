@@ -691,8 +691,71 @@ function loadMedia(media, f){
   };
   apply();
 }
+// ===== HLS 流式播放（自适应码率：网络好走480p，差自动降360p，手机上起播快不卡）=====
+let hlsInst = null;
+let hlsWanted = 0;
+const HLS_PROXY = 'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/';
+function hlsAbs(rel){
+  if(/^https?:\/\//i.test(rel)) return rel;
+  if(location.hostname.indexOf('github.io') < 0) return rel;
+  return HLS_PROXY + SONGS_REPO + '/main/' + rel.split('/').map(encodeURIComponent).join('/');
+}
+function destroyHls(){
+  hlsWanted++;
+  if(hlsInst){ try{ hlsInst.destroy(); }catch(e){} hlsInst = null; }
+}
+function hlsFallback(media, s){
+  const src = (s && s.file) || '';
+  if(src) loadMedia(media, src);
+}
+function ensureHlsLib(cb){
+  if(window.Hls) return cb(true);
+  const KEY = 'hlsJsCache_v1';
+  let cached = null;
+  try{ cached = localStorage.getItem(KEY); }catch(e){}
+  if(cached && cached.length > 50000){
+    try{ const sc = document.createElement('script'); sc.textContent = cached; document.body.appendChild(sc); }catch(e){}
+    if(window.Hls) return cb(true);
+  }
+  fetch((location.hostname.indexOf('github.io') < 0 ? 'hls.js' : HLS_PROXY + SONGS_REPO + '/main/hls.js'), {cache: 'force-cache'}).then(function(r){
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    return r.text();
+  }).then(function(t){
+    try{ localStorage.setItem(KEY, t); }catch(e){}
+    const sc = document.createElement('script'); sc.textContent = t; document.body.appendChild(sc);
+    cb(!!window.Hls);
+  }).catch(function(){ cb(false); });
+}
+function playHls(media, rel, s){
+  destroyHls();
+  const my = hlsWanted;
+  const url = hlsAbs(rel);
+  ensureHlsLib(function(ok){
+    if(my !== hlsWanted) return;
+    if(ok && window.Hls && window.Hls.isSupported()){
+      const h = new window.Hls({ maxBufferLength: 12, maxMaxBufferLength: 30, capLevelToPlayerSize: true, startLevel: -1 });
+      hlsInst = h;
+      h.on(window.Hls.Events.MANIFEST_PARSED, function(){ media.play().catch(function(){}); });
+      h.on(window.Hls.Events.ERROR, function(ev, data){
+        if(data && data.fatal){
+          try{ h.destroy(); }catch(e){}
+          if(hlsInst === h) hlsInst = null;
+          hlsFallback(media, s);
+          media.play().catch(function(){});
+        }
+      });
+      h.loadSource(url);
+      h.attachMedia(media);
+      return;
+    }
+    if(media.canPlayType('application/vnd.apple.mpegurl')){ media.src = url; media.play().catch(function(){}); return; }
+    hlsFallback(media, s);
+    media.play().catch(function(){});
+  });
+}
 function stopMedia(){
   invalidatePendingLoad();
+  destroyHls();
   audio.pause();
   audio.removeAttribute('src');
   audio.load();
@@ -780,9 +843,15 @@ function playAt(i, favSec){
     loadSegmented(curMedia, s.parts);
   } else if(isVid){
     curMedia = mvPlayer;
-    loadMedia(mvPlayer, s.file);
-    mvWrap.style.display = 'block';
-    enterMvMode();
+    if(s.hls){
+      mvWrap.style.display = 'block';
+      enterMvMode();
+      playHls(mvPlayer, s.hls, s);
+    } else {
+      loadMedia(mvPlayer, s.file);
+      mvWrap.style.display = 'block';
+      enterMvMode();
+    }
   } else {
     curMedia = audio;
     exitMvMode();
