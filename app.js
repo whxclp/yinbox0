@@ -691,31 +691,25 @@ function loadMedia(media, f){
   };
   apply();
 }
-// ===== HLS 流式播放（自适应码率 360p/480p；线路并发测速择优，失败自动换线路）=====
+// ===== HLS 流式播放（自适应码率 360p/480p；线路自动切换）=====
 let hlsInst = null;
 let hlsWanted = 0;
 let hlsWarm = 0;
-let hlsHostPref = '';
-try{ hlsHostPref = sessionStorage.getItem('hlsHostPref') || ''; }catch(e){}
 function hlsHosts(){
   var repo = SONGS_REPO;
-  return [
-    'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/' + repo + '/main/',
-    'https://gcore.jsdelivr.net/gh/whxclp/' + repo + '@main/',
-    'https://whxclp.github.io/' + repo + '/'
-  ];
+  return {
+    proxy: 'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/' + repo + '/main/',
+    cdn: 'https://gcore.jsdelivr.net/gh/whxclp/' + repo + '@main/',
+    site: 'https://whxclp.github.io/' + repo + '/'
+  };
 }
 function hlsCands(rel){
   rel = String(rel || '');
   if(/^https?:\/\//i.test(rel)) return [rel];
   if(location.hostname.indexOf('github.io') < 0) return [rel];
   var p = rel.split('/').map(encodeURIComponent).join('/');
-  var hosts = hlsHosts();
-  if(hlsHostPref){
-    hosts = hosts.filter(function(h){ return h !== hlsHostPref; }).sort(function(){ return 0; });
-    hosts.unshift(hlsHostPref);
-  }
-  return hosts.map(function(h){ return h + p; });
+  var h = hlsHosts();
+  return [h.proxy + p, h.cdn + p, h.site + p];
 }
 function destroyHls(){
   hlsWanted++;
@@ -730,7 +724,7 @@ function hlsInject(t){
   sc.textContent = t;
   document.body.appendChild(sc);
 }
-function hlsFetchText(u, ms){
+function hlsGet(u, kind, ms){
   return new Promise(function(resolve, reject){
     const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     const tm = setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} reject(new Error('timeout')); }, ms);
@@ -738,22 +732,13 @@ function hlsFetchText(u, ms){
     if(ctl) opt.signal = ctl.signal;
     fetch(u, opt).then(function(r){
       if(!r.ok) throw new Error('HTTP ' + r.status);
+      if(kind === 'gz'){
+        return r.blob().then(function(b){
+          const ds = new DecompressionStream('gzip');
+          return new Response(b.stream().pipeThrough(ds)).text();
+        });
+      }
       return r.text();
-    }).then(function(t){ clearTimeout(tm); resolve(t); }).catch(function(e){ clearTimeout(tm); reject(e); });
-  });
-}
-function hlsGunzip(u, ms){
-  return new Promise(function(resolve, reject){
-    const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-    const tm = setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} reject(new Error('timeout')); }, ms);
-    const opt = { cache: 'force-cache' };
-    if(ctl) opt.signal = ctl.signal;
-    fetch(u, opt).then(function(r){
-      if(!r.ok) throw new Error('HTTP ' + r.status);
-      return r.blob();
-    }).then(function(b){
-      const ds = new DecompressionStream('gzip');
-      return new Response(b.stream().pipeThrough(ds)).text();
     }).then(function(t){ clearTimeout(tm); resolve(t); }).catch(function(e){ clearTimeout(tm); reject(e); });
   });
 }
@@ -763,33 +748,31 @@ function ensureHlsLib(cb){
   let cached = null;
   try{ cached = localStorage.getItem(KEY); }catch(e){}
   if(cached && cached.length > 50000){ hlsInject(cached); if(window.Hls) return cb(true); }
-  if(location.hostname.indexOf('github.io') < 0){
-    hlsFetchText('hls.js', 15000).then(function(t){
-      if(t && t.length > 50000){ try{ localStorage.setItem(KEY, t); }catch(e){} hlsInject(t); }
-      cb(!!window.Hls);
-    }).catch(function(){ cb(false); });
-    return;
-  }
-  var hosts = hlsHosts();
+  var local = location.hostname.indexOf('github.io') < 0;
+  var h = hlsHosts();
   var gz = (typeof DecompressionStream !== 'undefined');
-  var jobs = [];
-  hosts.forEach(function(h){
-    if(gz) jobs.push(hlsGunzip(h + 'hls.js.gz', 15000));
-    jobs.push(hlsFetchText(h + 'hls.js', 20000));
-  });
-  var settled = 0;
-  var finished = false;
-  jobs.forEach(function(jb){
-    jb.then(function(t){
-      if(finished) return;
-      if(!t || t.length < 50000) return;
-      finished = true;
+  var urls = local ? [['hls.js', 'txt']] : (gz ? [
+    [h.cdn + 'hls.js.gz', 'gz'],
+    [h.proxy + 'hls.js.gz', 'gz'],
+    [h.cdn + 'hls.js', 'txt'],
+    [h.proxy + 'hls.js', 'txt'],
+    [h.site + 'hls.js', 'txt']
+  ] : [
+    [h.cdn + 'hls.js', 'txt'],
+    [h.proxy + 'hls.js', 'txt'],
+    [h.site + 'hls.js', 'txt']
+  ]);
+  let i = 0;
+  (function next(){
+    if(i >= urls.length) return cb(false);
+    const pair = urls[i++];
+    hlsGet(pair[0], pair[1], 12000).then(function(t){
+      if(!t || t.length < 50000) return next();
       try{ localStorage.setItem(KEY, t); }catch(e){}
       hlsInject(t);
-      cb(!!window.Hls);
-    }).catch(function(){});
-  });
-  setTimeout(function(){ if(!finished && !window.Hls) cb(false); }, 22000);
+      if(window.Hls) cb(true); else next();
+    }).catch(function(){ next(); });
+  })();
 }
 function warmHlsLib(){
   if(hlsWarm || window.Hls) return;
@@ -814,51 +797,31 @@ function playHls(media, rel, s){
       media.play().catch(function(){});
       return;
     }
-    // 并发测速：谁的 master 先回来就用谁
-    var order = [];
-    var picked = false;
-    function startWith(urls){
-      if(my !== hlsWanted || picked) return;
-      picked = true;
-      let ci = 0;
-      function weary(){
-        if(my !== hlsWanted) return;
-        if(ci >= urls.length){ hlsFallback(media, s); media.play().catch(function(){}); return; }
-        const url = urls[ci++];
-        const h = new window.Hls({
-          maxBufferLength: 12, maxMaxBufferLength: 30, capLevelToPlayerSize: true, startLevel: 0,
-          manifestLoadingMaxRetry: 1, manifestLoadingTimeOut: 10000,
-          levelLoadingTimeOut: 12000, fragLoadingTimeOut: 16000, fragLoadingMaxRetry: 2
-        });
-        hlsInst = h;
-        let started = false;
-        h.on(window.Hls.Events.MANIFEST_PARSED, function(){ started = true; media.play().catch(function(){}); });
-        h.on(window.Hls.Events.ERROR, function(ev, data){
-          if(!data || !data.fatal) return;
-          try{ h.destroy(); }catch(e){}
-          if(hlsInst === h) hlsInst = null;
-          if(!started || data.type === 'networkError'){ weary(); return; }
-          hlsFallback(media, s);
-          media.play().catch(function(){});
-        });
-        h.loadSource(url);
-        h.attachMedia(media);
-      }
-      weary();
-    }
-    var probes = cands.map(function(u, i){
-      var t0 = Date.now();
-      return hlsFetchText(u, 4500).then(function(){ return { u: u, i: i, ms: Date.now() - t0 }; }).catch(function(){ return null; });
-    });
-    Promise.all(probes).then(function(list){
+    let ci = 0;
+    function weary(){
       if(my !== hlsWanted) return;
-      var good = list.filter(Boolean).sort(function(a, b){ return a.ms - b.ms; });
-      if(!good.length) good = cands.map(function(u){ return { u: u }; });
-      var best = good[0].u;
-      try{ hlsHostPref = best.slice(0, best.length - rel.split('/').map(encodeURIComponent).join('/').length); sessionStorage.setItem('hlsHostPref', hlsHostPref); }catch(e){}
-      var ordered = [best].concat(cands.filter(function(x){ return x !== best; }));
-      startWith(ordered);
-    });
+      if(ci >= cands.length){ hlsFallback(media, s); media.play().catch(function(){}); return; }
+      const url = cands[ci++];
+      const h = new window.Hls({
+        maxBufferLength: 12, maxMaxBufferLength: 30, capLevelToPlayerSize: true, startLevel: 0,
+        manifestLoadingMaxRetry: 1, manifestLoadingTimeOut: 9000,
+        levelLoadingTimeOut: 12000, fragLoadingTimeOut: 15000, fragLoadingMaxRetry: 2
+      });
+      hlsInst = h;
+      let started = false;
+      h.on(window.Hls.Events.MANIFEST_PARSED, function(){ started = true; media.play().catch(function(){}); });
+      h.on(window.Hls.Events.ERROR, function(ev, data){
+        if(!data || !data.fatal) return;
+        try{ h.destroy(); }catch(e){}
+        if(hlsInst === h) hlsInst = null;
+        if(!started || data.type === 'networkError'){ weary(); return; }
+        hlsFallback(media, s);
+        media.play().catch(function(){});
+      });
+      h.loadSource(url);
+      h.attachMedia(media);
+    }
+    weary();
   });
 }
 function stopMedia(){
