@@ -702,8 +702,8 @@ function hlsCands(rel){
   var p = rel.split('/').map(encodeURIComponent).join('/');
   var repo = SONGS_REPO;
   return [
-    'https://gcore.jsdelivr.net/gh/whxclp/' + repo + '@main/' + p,
     'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/' + repo + '/main/' + p,
+    'https://gcore.jsdelivr.net/gh/whxclp/' + repo + '@main/' + p,
     'https://whxclp.github.io/' + repo + '/' + p
   ];
 }
@@ -719,8 +719,8 @@ function hlsLibUrls(suffix){
   var repo = SONGS_REPO;
   if(location.hostname.indexOf('github.io') < 0) return [suffix];
   return [
-    'https://gcore.jsdelivr.net/gh/whxclp/' + repo + '@main/' + suffix,
     'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/' + repo + '/main/' + suffix,
+    'https://gcore.jsdelivr.net/gh/whxclp/' + repo + '@main/' + suffix,
     'https://whxclp.github.io/' + repo + '/' + suffix
   ];
 }
