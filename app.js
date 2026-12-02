@@ -694,6 +694,7 @@ function loadMedia(media, f){
 // ===== HLS 流式播放（自适应码率：网络好走480p，差自动降360p；线路自动切换）=====
 let hlsInst = null;
 let hlsWanted = 0;
+let hlsWarm = 0;
 function hlsCands(rel){
   rel = String(rel || '');
   if(/^https?:\/\//i.test(rel)) return [rel];
@@ -714,44 +715,67 @@ function hlsFallback(media, s){
   const src = (s && s.file) || '';
   if(src) loadMedia(media, src);
 }
+function hlsLibUrls(suffix){
+  var repo = SONGS_REPO;
+  if(location.hostname.indexOf('github.io') < 0) return [suffix];
+  return [
+    'https://gcore.jsdelivr.net/gh/whxclp/' + repo + '@main/' + suffix,
+    'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/' + repo + '/main/' + suffix,
+    'https://whxclp.github.io/' + repo + '/' + suffix
+  ];
+}
+function hlsInject(t){
+  const sc = document.createElement('script');
+  sc.textContent = t;
+  document.body.appendChild(sc);
+}
 function ensureHlsLib(cb){
   if(window.Hls) return cb(true);
   const KEY = 'hlsJsCache_v1';
-  function inject(t){
-    try{
-      const sc = document.createElement('script');
-      sc.textContent = t;
-      document.body.appendChild(sc);
-    }catch(e){}
-  }
   let cached = null;
   try{ cached = localStorage.getItem(KEY); }catch(e){}
-  if(cached && cached.length > 50000){ inject(cached); if(window.Hls) return cb(true); }
-  const urls = (location.hostname.indexOf('github.io') < 0) ? ['hls.js'] : [
-    'https://gcore.jsdelivr.net/gh/whxclp/' + SONGS_REPO + '@main/hls.js',
-    'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/' + SONGS_REPO + '/main/hls.js',
-    'https://whxclp.github.io/' + SONGS_REPO + '/hls.js'
-  ];
+  if(cached && cached.length > 50000){ hlsInject(cached); if(window.Hls) return cb(true); }
+  const gz = (typeof DecompressionStream !== 'undefined');
+  const urls = (gz ? hlsLibUrls('hls.js.gz') : []).concat(hlsLibUrls('hls.js'));
   let i = 0;
   (function next(){
     if(i >= urls.length) return cb(false);
     const u = urls[i++];
     const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-    const tm = setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} }, 18000);
+    const tm = setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} }, 20000);
     const opt = { cache: 'force-cache' };
     if(ctl) opt.signal = ctl.signal;
+    const done = function(t){
+      clearTimeout(tm);
+      if(!t || t.length < 50000) return next();
+      try{ localStorage.setItem(KEY, t); }catch(e){}
+      hlsInject(t);
+      if(window.Hls) cb(true); else next();
+    };
+    const fail = function(){ clearTimeout(tm); next(); };
     fetch(u, opt).then(function(r){
       if(!r.ok) throw new Error('HTTP ' + r.status);
+      if(/\.gz$/i.test(u) && gz){
+        return r.blob().then(function(b){
+          const ds = new DecompressionStream('gzip');
+          return new Response(b.stream().pipeThrough(ds)).text();
+        });
+      }
       return r.text();
-    }).then(function(t){
-      clearTimeout(tm);
-      if(!t || t.length < 50000) throw new Error('too small');
-      try{ localStorage.setItem(KEY, t); }catch(e){}
-      inject(t);
-      if(window.Hls) cb(true); else next();
-    }).catch(function(){ clearTimeout(tm); next(); });
+    }).then(done).catch(fail);
   })();
 }
+function warmHlsLib(){
+  if(hlsWarm || window.Hls) return;
+  try{ if((localStorage.getItem('hlsJsCache_v1') || '').length > 50000) return; }catch(e){}
+  hlsWarm = 1;
+  ensureHlsLib(function(){});
+}
+window.addEventListener('load', function(){
+  setTimeout(function(){
+    try{ if(songs && songs.some(function(x){ return !!(x && x.hls); })) warmHlsLib(); }catch(e){}
+  }, 1500);
+});
 function playHls(media, rel, s){
   destroyHls();
   const my = hlsWanted;
@@ -770,7 +794,7 @@ function playHls(media, rel, s){
       if(ci >= cands.length){ hlsFallback(media, s); media.play().catch(function(){}); return; }
       const url = cands[ci++];
       const h = new window.Hls({
-        maxBufferLength: 12, maxMaxBufferLength: 30, capLevelToPlayerSize: true, startLevel: -1,
+        maxBufferLength: 12, maxMaxBufferLength: 30, capLevelToPlayerSize: true, startLevel: 0,
         manifestLoadingMaxRetry: 1, manifestLoadingTimeOut: 12000,
         levelLoadingTimeOut: 15000, fragLoadingTimeOut: 20000, fragLoadingMaxRetry: 2
       });
