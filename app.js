@@ -691,21 +691,31 @@ function loadMedia(media, f){
   };
   apply();
 }
-// ===== HLS 流式播放（自适应码率：网络好走480p，差自动降360p；线路自动切换）=====
+// ===== HLS 流式播放（自适应码率 360p/480p；线路并发测速择优，失败自动换线路）=====
 let hlsInst = null;
 let hlsWanted = 0;
 let hlsWarm = 0;
+let hlsHostPref = '';
+try{ hlsHostPref = sessionStorage.getItem('hlsHostPref') || ''; }catch(e){}
+function hlsHosts(){
+  var repo = SONGS_REPO;
+  return [
+    'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/' + repo + '/main/',
+    'https://gcore.jsdelivr.net/gh/whxclp/' + repo + '@main/',
+    'https://whxclp.github.io/' + repo + '/'
+  ];
+}
 function hlsCands(rel){
   rel = String(rel || '');
   if(/^https?:\/\//i.test(rel)) return [rel];
   if(location.hostname.indexOf('github.io') < 0) return [rel];
   var p = rel.split('/').map(encodeURIComponent).join('/');
-  var repo = SONGS_REPO;
-  return [
-    'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/' + repo + '/main/' + p,
-    'https://gcore.jsdelivr.net/gh/whxclp/' + repo + '@main/' + p,
-    'https://whxclp.github.io/' + repo + '/' + p
-  ];
+  var hosts = hlsHosts();
+  if(hlsHostPref){
+    hosts = hosts.filter(function(h){ return h !== hlsHostPref; }).sort(function(){ return 0; });
+    hosts.unshift(hlsHostPref);
+  }
+  return hosts.map(function(h){ return h + p; });
 }
 function destroyHls(){
   hlsWanted++;
@@ -715,19 +725,37 @@ function hlsFallback(media, s){
   const src = (s && s.file) || '';
   if(src) loadMedia(media, src);
 }
-function hlsLibUrls(suffix){
-  var repo = SONGS_REPO;
-  if(location.hostname.indexOf('github.io') < 0) return [suffix];
-  return [
-    'https://gh-proxy.com/https://raw.githubusercontent.com/whxclp/' + repo + '/main/' + suffix,
-    'https://gcore.jsdelivr.net/gh/whxclp/' + repo + '@main/' + suffix,
-    'https://whxclp.github.io/' + repo + '/' + suffix
-  ];
-}
 function hlsInject(t){
   const sc = document.createElement('script');
   sc.textContent = t;
   document.body.appendChild(sc);
+}
+function hlsFetchText(u, ms){
+  return new Promise(function(resolve, reject){
+    const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const tm = setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} reject(new Error('timeout')); }, ms);
+    const opt = { cache: 'force-cache' };
+    if(ctl) opt.signal = ctl.signal;
+    fetch(u, opt).then(function(r){
+      if(!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    }).then(function(t){ clearTimeout(tm); resolve(t); }).catch(function(e){ clearTimeout(tm); reject(e); });
+  });
+}
+function hlsGunzip(u, ms){
+  return new Promise(function(resolve, reject){
+    const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const tm = setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} reject(new Error('timeout')); }, ms);
+    const opt = { cache: 'force-cache' };
+    if(ctl) opt.signal = ctl.signal;
+    fetch(u, opt).then(function(r){
+      if(!r.ok) throw new Error('HTTP ' + r.status);
+      return r.blob();
+    }).then(function(b){
+      const ds = new DecompressionStream('gzip');
+      return new Response(b.stream().pipeThrough(ds)).text();
+    }).then(function(t){ clearTimeout(tm); resolve(t); }).catch(function(e){ clearTimeout(tm); reject(e); });
+  });
 }
 function ensureHlsLib(cb){
   if(window.Hls) return cb(true);
@@ -735,35 +763,33 @@ function ensureHlsLib(cb){
   let cached = null;
   try{ cached = localStorage.getItem(KEY); }catch(e){}
   if(cached && cached.length > 50000){ hlsInject(cached); if(window.Hls) return cb(true); }
-  const gz = (typeof DecompressionStream !== 'undefined');
-  const urls = (gz ? hlsLibUrls('hls.js.gz') : []).concat(hlsLibUrls('hls.js'));
-  let i = 0;
-  (function next(){
-    if(i >= urls.length) return cb(false);
-    const u = urls[i++];
-    const ctl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
-    const tm = setTimeout(function(){ try{ if(ctl) ctl.abort(); }catch(e){} }, 20000);
-    const opt = { cache: 'force-cache' };
-    if(ctl) opt.signal = ctl.signal;
-    const done = function(t){
-      clearTimeout(tm);
-      if(!t || t.length < 50000) return next();
+  if(location.hostname.indexOf('github.io') < 0){
+    hlsFetchText('hls.js', 15000).then(function(t){
+      if(t && t.length > 50000){ try{ localStorage.setItem(KEY, t); }catch(e){} hlsInject(t); }
+      cb(!!window.Hls);
+    }).catch(function(){ cb(false); });
+    return;
+  }
+  var hosts = hlsHosts();
+  var gz = (typeof DecompressionStream !== 'undefined');
+  var jobs = [];
+  hosts.forEach(function(h){
+    if(gz) jobs.push(hlsGunzip(h + 'hls.js.gz', 15000));
+    jobs.push(hlsFetchText(h + 'hls.js', 20000));
+  });
+  var settled = 0;
+  var finished = false;
+  jobs.forEach(function(jb){
+    jb.then(function(t){
+      if(finished) return;
+      if(!t || t.length < 50000) return;
+      finished = true;
       try{ localStorage.setItem(KEY, t); }catch(e){}
       hlsInject(t);
-      if(window.Hls) cb(true); else next();
-    };
-    const fail = function(){ clearTimeout(tm); next(); };
-    fetch(u, opt).then(function(r){
-      if(!r.ok) throw new Error('HTTP ' + r.status);
-      if(/\.gz$/i.test(u) && gz){
-        return r.blob().then(function(b){
-          const ds = new DecompressionStream('gzip');
-          return new Response(b.stream().pipeThrough(ds)).text();
-        });
-      }
-      return r.text();
-    }).then(done).catch(fail);
-  })();
+      cb(!!window.Hls);
+    }).catch(function(){});
+  });
+  setTimeout(function(){ if(!finished && !window.Hls) cb(false); }, 22000);
 }
 function warmHlsLib(){
   if(hlsWarm || window.Hls) return;
@@ -774,7 +800,7 @@ function warmHlsLib(){
 window.addEventListener('load', function(){
   setTimeout(function(){
     try{ if(songs && songs.some(function(x){ return !!(x && x.hls); })) warmHlsLib(); }catch(e){}
-  }, 1500);
+  }, 1200);
 });
 function playHls(media, rel, s){
   destroyHls();
@@ -788,31 +814,51 @@ function playHls(media, rel, s){
       media.play().catch(function(){});
       return;
     }
-    let ci = 0;
-    function weary(){
-      if(my !== hlsWanted) return;
-      if(ci >= cands.length){ hlsFallback(media, s); media.play().catch(function(){}); return; }
-      const url = cands[ci++];
-      const h = new window.Hls({
-        maxBufferLength: 12, maxMaxBufferLength: 30, capLevelToPlayerSize: true, startLevel: 0,
-        manifestLoadingMaxRetry: 1, manifestLoadingTimeOut: 12000,
-        levelLoadingTimeOut: 15000, fragLoadingTimeOut: 20000, fragLoadingMaxRetry: 2
-      });
-      hlsInst = h;
-      let started = false;
-      h.on(window.Hls.Events.MANIFEST_PARSED, function(){ started = true; media.play().catch(function(){}); });
-      h.on(window.Hls.Events.ERROR, function(ev, data){
-        if(!data || !data.fatal) return;
-        try{ h.destroy(); }catch(e){}
-        if(hlsInst === h) hlsInst = null;
-        if(!started || data.type === 'networkError'){ weary(); return; }
-        hlsFallback(media, s);
-        media.play().catch(function(){});
-      });
-      h.loadSource(url);
-      h.attachMedia(media);
+    // 并发测速：谁的 master 先回来就用谁
+    var order = [];
+    var picked = false;
+    function startWith(urls){
+      if(my !== hlsWanted || picked) return;
+      picked = true;
+      let ci = 0;
+      function weary(){
+        if(my !== hlsWanted) return;
+        if(ci >= urls.length){ hlsFallback(media, s); media.play().catch(function(){}); return; }
+        const url = urls[ci++];
+        const h = new window.Hls({
+          maxBufferLength: 12, maxMaxBufferLength: 30, capLevelToPlayerSize: true, startLevel: 0,
+          manifestLoadingMaxRetry: 1, manifestLoadingTimeOut: 10000,
+          levelLoadingTimeOut: 12000, fragLoadingTimeOut: 16000, fragLoadingMaxRetry: 2
+        });
+        hlsInst = h;
+        let started = false;
+        h.on(window.Hls.Events.MANIFEST_PARSED, function(){ started = true; media.play().catch(function(){}); });
+        h.on(window.Hls.Events.ERROR, function(ev, data){
+          if(!data || !data.fatal) return;
+          try{ h.destroy(); }catch(e){}
+          if(hlsInst === h) hlsInst = null;
+          if(!started || data.type === 'networkError'){ weary(); return; }
+          hlsFallback(media, s);
+          media.play().catch(function(){});
+        });
+        h.loadSource(url);
+        h.attachMedia(media);
+      }
+      weary();
     }
-    weary();
+    var probes = cands.map(function(u, i){
+      var t0 = Date.now();
+      return hlsFetchText(u, 4500).then(function(){ return { u: u, i: i, ms: Date.now() - t0 }; }).catch(function(){ return null; });
+    });
+    Promise.all(probes).then(function(list){
+      if(my !== hlsWanted) return;
+      var good = list.filter(Boolean).sort(function(a, b){ return a.ms - b.ms; });
+      if(!good.length) good = cands.map(function(u){ return { u: u }; });
+      var best = good[0].u;
+      try{ hlsHostPref = best.slice(0, best.length - rel.split('/').map(encodeURIComponent).join('/').length); sessionStorage.setItem('hlsHostPref', hlsHostPref); }catch(e){}
+      var ordered = [best].concat(cands.filter(function(x){ return x !== best; }));
+      startWith(ordered);
+    });
   });
 }
 function stopMedia(){
