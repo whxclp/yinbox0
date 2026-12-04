@@ -1,4 +1,4 @@
-
+﻿
 // ===== PWA 注册 =====
 if('serviceWorker' in navigator){ window.addEventListener('load', ()=>{ navigator.serviceWorker.register('sw.js').catch(()=>{}); }); }
 // ===== 数据 =====
@@ -212,7 +212,8 @@ function loadSongs(){
 // ===== 工具分类（可下载的小脚本；文件统一放媒体仓 yinbox3）=====
 const TOOLS = [
   {name:'双响炮', href:'https://whxclp.github.io/yinbox3/双响炮2.5.2.user.js', save:'双响炮2.5.2.user.js', desc:'抖音等视频站过滤广告·直播·登录弹窗，自定义清晰度，禁自动播放、双击全屏（需先装暴力猴）'},
-  {name:'歌词配轴工具', href:'https://whxclp.github.io/yinbox3/歌词配轴工具.html', save:'歌词配轴工具.html', desc:'音频/视频打轴、导出 LRC·SRT，可去掉画面上的歌词与水印'},
+  {name:'歌词配轴工具', href:'https://whxclp.github.io/yinbox23/歌词配轴工具.html', save:'歌词配轴工具.html', desc:'音频/视频打轴、导出 LRC·SRT，可去掉画面上的歌词与水印（后端+去水印在一键包里）'},
+  {name:'歌词配轴·一键包（含后端）', href:'https://whxclp.github.io/yinbox23/音盒工具包_歌词配轴.zip', save:'音盒工具包_歌词配轴.zip', desc:'工具+提词服务后端+启动脚本，解压双击「启动提词服务.cmd」即用'},
   {name:'视频音频合并·单文件版', href:'https://whxclp.github.io/yinbox3/视频音频合并.html', save:'视频音频合并.html', desc:'三模式合成：①视频小段拼接 ②音频小段拼接 ③音视频合成；双击本文件即用，纯本地不上传'},
   {name:'视频音频合并·扩展版', href:'https://whxclp.github.io/yinbox3/视频音频合并扩展.zip', save:'视频音频合并扩展.zip', desc:'扩展版 1.2.0：装进浏览器工具栏点开即用；解压后在 edge://extensions 选择「加载解压缩的扩展」'},
   {name:'视频音频合并·扩展版（含Cookie）', href:'https://whxclp.github.io/yinbox3/视频音频合并扩展（含Cookie）.zip', save:'视频音频合并扩展（含Cookie）.zip', desc:'扩展版（含 Cookie 采集）：合成时可带上网页 Cookie 抓直链；解压后在 edge://extensions 选择「加载解压缩的扩展」'},
